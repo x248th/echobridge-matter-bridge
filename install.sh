@@ -1,10 +1,39 @@
 #!/usr/bin/env bash
+# echobridge-addon-install-contract: 2
 # EchoBridge Matter Bridge インストーラ（冪等・再実行安全）。
 # 依存導入・data/と~/addon-data/matter-bridge/の準備・systemd unitを実パスに置換して配置・sudoers配置・enable/startまで行う。
 # 構成はHAP版 install.sh の踏襲（venv/pip → Node/npm ci に翻案）。
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+# ■ 契約2（2026-12-09・上の宣言の1行と対。本体の新しい導入ヘルパーはこの行が無い install.sh を拒む）
+# 本体の新しい導入ヘルパーは、root 専有の作業場所（/var/tmp の 0700）から install.sh を実行し、
+# root の作業が全部終わってから最終の置き場所へ移して本体ユーザーに渡し、そのあとで起動する。
+#   ECHOBRIDGE_ADDON_DIR         最終の置き場所（unit に書くパス・data/status.json・旧置き場所の検査の基準）。
+#                                既定は $REPO_DIR＝旧ヘルパー（最終の置き場所で直接実行）と同じ動き。
+#   ECHOBRIDGE_ADDON_DEFER_START 1 なら unit・sudoers・daemon-reload・enable までで止め、起動しない
+#                                （起動はヘルパーが移してから行う）。既定 0＝今までどおり起動して確かめる。
+# data/ は実行した場所（$REPO_DIR）に作る＝木と一緒に最終の置き場所へ移る。
+ADDON_DIR="${ECHOBRIDGE_ADDON_DIR:-$REPO_DIR}"
+DEFER_START="${ECHOBRIDGE_ADDON_DEFER_START:-0}"
+case "$ADDON_DIR" in
+    /*) ;;
+    *) echo "!! ECHOBRIDGE_ADDON_DIR は絶対パスで渡すこと: $ADDON_DIR" >&2; exit 2 ;;
+esac
+# unit へは sed で埋める（区切りは |）。sed の置換文字列で意味を持つ & と \、区切りの |、改行は受け付けない。
+if [[ "$ADDON_DIR" == *[\|\&\\]* || "$ADDON_DIR" == *$'\n'* ]]; then
+    echo "!! ECHOBRIDGE_ADDON_DIR に使えない文字（| & \\ 改行）が入っている: $ADDON_DIR" >&2
+    exit 2
+fi
+case "$DEFER_START" in
+    0|1) ;;
+    *) echo "!! ECHOBRIDGE_ADDON_DEFER_START は 0 か 1: $DEFER_START" >&2; exit 2 ;;
+esac
+# 別の場所から実行して、ここで起動まですると、unit は最終の置き場所を指すのに中身はまだ無い。
+if [ "$ADDON_DIR" != "$REPO_DIR" ] && [ "$DEFER_START" != "1" ]; then
+    echo "!! ECHOBRIDGE_ADDON_DIR（$ADDON_DIR）が実行した場所（$REPO_DIR）と違うときは、ECHOBRIDGE_ADDON_DEFER_START=1 で呼ぶこと（移す前に起動しない）。" >&2
+    exit 2
+fi
 USER_NAME="$(id -un)"
 UNIT_SRC="$REPO_DIR/systemd/matter-bridge.service"
 UNIT_DST="/etc/systemd/system/matter-bridge.service"
@@ -22,7 +51,7 @@ SUDOERS_OLD="/etc/sudoers.d/echobridge-addon-matter"
 SYSTEMCTL="$(command -v systemctl)"
 NODE_BIN="$(command -v node)"
 NPM_BIN="$(command -v npm)"
-STATUS_JSON="$REPO_DIR/data/status.json"
+STATUS_JSON="$ADDON_DIR/data/status.json"
 # 起動確認のタイムアウト（秒）。dev 機・2026-07-21 実測≈5秒（ActiveEnter→status.json 書込≈5.6秒・
 # DEV_LOG M9。機種は当時の記録に無い）に対する余裕を見て90秒。環境変数で上書き可（検証用）。
 STARTUP_TIMEOUT="${MATTER_BRIDGE_STARTUP_TIMEOUT:-90}"
@@ -36,18 +65,57 @@ NODE_ID="echobridge-matter-bridge"
 #   親 ~/addon-data/ は他のアドオンと共有する。**無いときだけ**作ってユーザへ渡し、在れば触らない。
 #   子 ~/addon-data/matter-bridge/ もユーザ所有。**中身には触れない**（再インストールで引き継ぐ）。
 #   2回目以降の実行では、親は触らず、子は chown が同じ値を書くだけ。
+# ★危険2（2026-12-09）: ~/addon-data は本体ユーザーが書ける場所なので、root のまま mkdir・chmod・chown を
+#   撃つと、本体ユーザーが置いたシンボリックリンクを辿って任意のパスを本体ユーザーの持ち物にされうる。
+#   そこで (1) 親・子がリンクなら何もせずに止め、(2) 作る・mode をそろえる・group をそろえるは本体ユーザーの
+#   権限で行う（as_user。リンクを辿っても、本体ユーザーが元々変えられる物しか変わらない）。
+#   (3) root でしかできないのは「所有者が本体ユーザーでない子を本体ユーザーへ直す」だけで、それは
+#   fix_child_owner がリンクを辿らない形で行う。
+as_user() {
+    local user="$1"
+    shift
+    if [ "$(id -u)" -eq 0 ]; then
+        runuser -u "$user" -- "$@"
+    else
+        "$@" # root でない＝本体ユーザーが自分で実行している（runuser は root 専用）
+    fi
+}
+
+# 所有者が本体ユーザーでない子を、root で本体ユーザーへ直す。★リンクを辿らない:
+#   親へ cd -P で入り、入った先が本当に <ホーム>/addon-data であることを確かめてから、子をその場からの
+#   相対名で chown -h する。cd したあとで親をリンクへすり替えられても、cwd は元の親のまま。
+#   子がリンクへすり替えられても、chown -h はリンクそのものしか変えない。
+fix_child_owner() {
+    local user="$1" home="$2" home_phys
+    home_phys="$(cd -P -- "$home" && pwd)"
+    (
+        cd -P -- "$home_phys/addon-data"
+        if [ "$(pwd)" != "$home_phys/addon-data" ] || [ -L "$ADDON_ID" ] || [ ! -d "$ADDON_ID" ]; then
+            echo "!! $home_phys/addon-data/$ADDON_ID が途中でリンク等に差し替えられた。所有者は直さずに止める。" >&2
+            exit 1
+        fi
+        chown -h "$user:$user" -- "$ADDON_ID"
+    )
+}
+
 prepare_addon_data() {
     local user="$1" home="$2"
     local root="$home/addon-data"
     local dir="$root/$ADDON_ID"
-    local other_owner=""
+    local other_owner="" p
+    for p in "$root" "$dir"; do
+        if [ -L "$p" ]; then
+            echo "!! シンボリックリンクになっているので、何も変えずに止める: $p" >&2
+            echo "!! リンクを取り除いて本体ユーザー（$user）のディレクトリにしてから、もう一度 install.sh を実行すること。" >&2
+            return 1
+        fi
+    done
     if [ ! -d "$root" ]; then
-        mkdir -p "$root"
-        chown "$user:$user" "$root"
+        as_user "$user" mkdir -p "$root"
         echo "==> 作成: $root（所有者 $user）"
     fi
     if [ ! -d "$dir" ]; then
-        mkdir -m 700 "$dir"
+        as_user "$user" mkdir -m 700 "$dir"
         echo "==> 作成: $dir"
     else
         # 既に在る子は**中身に触れない**が、パーミッションは 700 にそろえる（M15・H1）。
@@ -61,7 +129,7 @@ prepare_addon_data() {
         if [ "$owner" = "$user" ]; then
             mode="$(stat -c %a "$dir" 2>/dev/null || echo "")"
             if [ "$mode" != "700" ]; then
-                chmod 700 "$dir"
+                as_user "$user" chmod 700 "$dir"
                 echo "==> パーミッションをそろえた: $dir（$mode → 700）"
             fi
         else
@@ -69,10 +137,13 @@ prepare_addon_data() {
             echo "==> 所有者が ${owner:-不明} で $user ではないので、パーミッションは変えない: $dir" >&2
         fi
     fi
-    chown "$user:$user" "$dir"
-    # set -e なので、ここまで来れば chown は成功している（§10: 起きた事だけを書く）。
     if [ -n "$other_owner" ]; then
+        fix_child_owner "$user" "$home"
+        # set -e なので、ここまで来れば chown は成功している（§10: 起きた事だけを書く）。
         echo "==> 所有者と group を $user に直した: $dir（中身は変えていない）" >&2
+    else
+        # 所有者は本体ユーザーのまま、group だけを本体ユーザーへそろえる（R-8。本体ユーザーの権限でできる）。
+        as_user "$user" chown "$user:$user" "$dir"
     fi
     echo "==> ペアリング情報の置き場所: $dir（アンインストールしても残る）"
 }
@@ -121,7 +192,7 @@ wait_for_started() {
     return 1
 }
 
-echo "==> REPO=$REPO_DIR USER=$USER_NAME NODE=$NODE_BIN"
+echo "==> REPO=$REPO_DIR ADDON_DIR=$ADDON_DIR DEFER_START=$DEFER_START USER=$USER_NAME NODE=$NODE_BIN"
 
 # sudo で実行された場合、$USER_NAME は root になる（unitのUser=とsudoers対象がrootになり不正）。
 # 実ユーザ(SUDO_USER)へ倒す＝「sudo ./install.sh」で正しい所有者が入る。
@@ -134,6 +205,11 @@ if [ -z "$NODE_BIN" ] || [ -z "$NPM_BIN" ]; then
     echo "!! node/npm が見つからない。Node.js（運用目標 22 LTS）を先に入れること。" >&2
     exit 1
 fi
+# root で走るときは、本体ユーザーの領域を本体ユーザーとして触る（as_user・危険2）ので runuser が要る。
+if [ "$(id -u)" -eq 0 ] && ! command -v runuser >/dev/null; then
+    echo "!! runuser が見つからない（util-linux）。本体ユーザーの領域を root のまま触らないために要る。" >&2
+    exit 1
+fi
 
 # ホームは $HOME ではなくパスワードDBから取る（sudo／本体ヘルパー経由では $HOME が root のことがある）。
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
@@ -143,12 +219,20 @@ if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
 fi
 STORAGE_DIR="$USER_HOME/addon-data/$ADDON_ID"
 # 何かを変える前に、移行漏れを確かめる（旧 data/ にだけペアリング情報があるなら中断）。
-if ! check_legacy_storage "$REPO_DIR/data/$NODE_ID" "$STORAGE_DIR/$NODE_ID"; then
+# 旧置き場所は最終の置き場所の data/ の下（別の場所から実行されても、見るのは今の導入の data/）。
+if ! check_legacy_storage "$ADDON_DIR/data/$NODE_ID" "$STORAGE_DIR/$NODE_ID"; then
     exit 1
 fi
 
 # 1. 依存（node_modules 不在時のみ npm ci。@matter/main は package-lock.json で完全固定）
 if [ ! -d "$REPO_DIR/node_modules" ]; then
+    # 別の場所（root 専有の作業場所）から実行されたときは、本体ユーザーは中に入れず npm ci が通らない。
+    # 配布物（tarball）には node_modules が入っているので、無いのは配り方の誤り＝試さずに止める。
+    if [ "$ADDON_DIR" != "$REPO_DIR" ]; then
+        echo "!! node_modules が無い: $REPO_DIR/node_modules" >&2
+        echo "!! 最終の置き場所（$ADDON_DIR）とは別の場所から実行されたので、npm ci はしない。配布物（tarball）をそのまま展開して渡すこと。" >&2
+        exit 1
+    fi
     echo "==> 依存インストール（npm ci）"
     (cd "$REPO_DIR" && sudo -u "$USER_NAME" "$NPM_BIN" ci --no-fund --no-audit)
 else
@@ -181,8 +265,9 @@ fi
 prepare_addon_data "$USER_NAME" "$USER_HOME"
 
 # 3. unitテンプレートのプレースホルダを実パスに置換 → 配置
+#    ★%REPO% は最終の置き場所（契約2）。実行した場所（作業場所かもしれない）は書かない。
 echo "==> systemd unit配置: $UNIT_DST"
-sed -e "s|%REPO%|$REPO_DIR|g" -e "s|%USER%|$USER_NAME|g" -e "s|%NODE%|$NODE_BIN|g" "$UNIT_SRC" > "$UNIT_TMP"
+sed -e "s|%REPO%|$ADDON_DIR|g" -e "s|%USER%|$USER_NAME|g" -e "s|%NODE%|$NODE_BIN|g" "$UNIT_SRC" > "$UNIT_TMP"
 # mktemp は 600 で作るので、配置時に権限と所有者を明示する（cp だと 600 のまま置かれる）。
 sudo install -m 0644 -o root -g root "$UNIT_TMP" "$UNIT_DST"
 rm -f "$UNIT_TMP"
@@ -198,7 +283,7 @@ echo "==> sudoers生成・検証: $SUDOERS_DST"
 cat > "$SUDOERS_TMP" <<SUDO
 # EchoBridge Matterアドオン: 本体WebUIがアドオンを起動/停止/再起動するための最小権限。
 # install.sh が visudo -c 検証を通してから配置する（手動 visudo 工程は不要）。
-$USER_NAME ALL=(ALL) NOPASSWD: $SYSTEMCTL enable --now matter-bridge.service, $SYSTEMCTL disable --now matter-bridge.service, $SYSTEMCTL restart matter-bridge.service
+$USER_NAME ALL=(root) NOPASSWD: $SYSTEMCTL enable --now matter-bridge.service, $SYSTEMCTL disable --now matter-bridge.service, $SYSTEMCTL restart matter-bridge.service
 SUDO
 if sudo visudo -c -f "$SUDOERS_TMP" >/dev/null; then
     # install=cp相当＋権限を原子的に設定（sudoers.dは0440/root:root必須）。冪等（毎回上書き）。
@@ -216,33 +301,43 @@ else
     exit 1
 fi
 
-# 5. 反映＋自動起動有効化＋起動
+# 5. 反映＋自動起動有効化（ここまでは常に行う）＋起動（DEFER_START=1 なら呼び出し側へ任せる）
 sudo systemctl daemon-reload
 sudo systemctl enable matter-bridge
 
-# 起動確認の基準時刻マーカーは restart より前に置く（これより新しい status.json だけを
-# 「今回の起動が書いたもの」と認める）。失敗時は exit 1＝本体インストールヘルパーの
-# 自動ロールバックが発火する側へ倒す（半導入状態の袋小路を構造的に消す）。
-STARTUP_MARKER="$(mktemp "${TMPDIR:-/tmp}/matter-bridge-startmark.XXXXXX")"
-sudo systemctl restart matter-bridge
-if ! wait_for_started "$STATUS_JSON" "$STARTUP_MARKER" "$STARTUP_TIMEOUT"; then
+if [ "$DEFER_START" = "1" ]; then
+    # 契約2: 起動は呼び出し側（本体の導入ヘルパー）が、最終の置き場所へ移してから行う。
+    echo "==> 起動はしない（ECHOBRIDGE_ADDON_DEFER_START=1）: unit は $ADDON_DIR を指している。移してから起動すること"
+else
+    # 起動確認の基準時刻マーカーは restart より前に置く（これより新しい status.json だけを
+    # 「今回の起動が書いたもの」と認める）。失敗時は exit 1＝本体インストールヘルパーの
+    # 自動ロールバックが発火する側へ倒す（半導入状態の袋小路を構造的に消す）。
+    STARTUP_MARKER="$(mktemp "${TMPDIR:-/tmp}/matter-bridge-startmark.XXXXXX")"
+    sudo systemctl restart matter-bridge
+    if ! wait_for_started "$STATUS_JSON" "$STARTUP_MARKER" "$STARTUP_TIMEOUT"; then
+        rm -f "$STARTUP_MARKER"
+        exit 1
+    fi
     rm -f "$STARTUP_MARKER"
-    exit 1
 fi
-rm -f "$STARTUP_MARKER"
 
+if [ "$DEFER_START" = "1" ]; then
+    DONE_NOTE="インストールの準備まで完了（起動はしていない・呼び出し側が $ADDON_DIR へ移してから起動する）。"
+else
+    DONE_NOTE="インストール完了。"
+fi
 cat <<EOF
 
-==> インストール完了。
+==> $DONE_NOTE
     状態:     systemctl status matter-bridge
     ログ:     journalctl -u matter-bridge -f
-    異常ログ: data/error_addon.log（WARN以上のみ・1MB超で.oldへローテ〔稼働中も〕）
+    異常ログ: $ADDON_DIR/data/error_addon.log（WARN以上のみ・1MB超で.oldへローテ〔稼働中も〕）
     ペアリング情報: $STORAGE_DIR（アンインストールしても残る）
     ペアリング: 本体の管理画面の「スマートホーム連携（β版）」カードに
                 QRとPINが出ます（未登録のときだけ。登録済みなら出ません）
-                （PINは data/status.json にも入ります・QRは data/qr.svg）
+                （PINは $ADDON_DIR/data/status.json にも入ります・QRは $ADDON_DIR/data/qr.svg）
 
     本体と同じ機体で動かす場合、トークンの設定は不要です（本体のトークン認証が
-    ON/OFF どちらでも）。本体を別の機体に置く構成のときだけ data/env に
-    ECHOBRIDGE_URL= と ECHOBRIDGE_TOKEN= を書いて chmod 600 data/env（詳細は README）。
+    ON/OFF どちらでも）。本体を別の機体に置く構成のときだけ $ADDON_DIR/data/env に
+    ECHOBRIDGE_URL= と ECHOBRIDGE_TOKEN= を書いて chmod 600（詳細は README）。
 EOF
