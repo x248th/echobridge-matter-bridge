@@ -1,18 +1,20 @@
 // status: 本体WebUIが読む契約ファイル data/status.json と data/qr.svg を書き出す。
 // 契約（本体側で確定・本体が読むのはこの2ファイルのみ）:
 //   必須 service / display_name / version（いずれか欠ける・versionが"unknown"だとカードが出ない）。
-//   任意（汎用描画） paired_clients / pin / pairing_window_open。xhm_uri・bridge_name は本体が読まない＝書かない。
+//   任意（汎用描画） paired_clients / pin / pairing_window_open / pairing_stuck（＋本体不読の pairing_stuck_reason）。xhm_uri・bridge_name は本体が読まない＝書かない。
 //   ★pin は登録を受け付けるとき（未登録）だけ書く（M13）。§6-3 では pin が無ければ本体は
 //   ペアリングコードも QR も出さない。登録済みのときの元のコードは使えないので出さない。
 //   updated_at はデバッグ用（本体不読）。走査はリクエスト毎評価＝置けばリロードでカードが出る。
 //   QRは稼働中のみ /api/addon/{id}/qr が data/qr.svg を配信する（無ければ404）。
 // 移植元の流儀（hap_bridge/main.py）: tmp+rename のアトミック置換・chmod 600・差分時のみ書く。
+import { existsSync } from "node:fs";
 import { chmod, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import QRCode from "qrcode";
 
 import { ts } from "./logtime.js";
+import { NODE_ID } from "./paths.js";
 
 // service は systemdユニット名かつ本体の ADDON_SERVICE_WHITELIST と一致必須（不一致＝トグル不能）。
 const SERVICE = "matter-bridge";
@@ -35,6 +37,16 @@ const PAIRED_LABEL = "ペアリングシステム数";
 //   WindowNotOpen=0 / EnhancedWindowOpen=1 / BasicWindowOpen=2）。
 // status.js は @matter/* を import しない（テストで ServerNode を作らずに済ませるため）ので数値で持つ。
 const WINDOW_NOT_OPEN = 0;
+// ① 工場出荷リセット待ちの時間切れ（判断52）。decommissioned のあと、この時間たっても
+// リセットが始まらなければ、プロセスを終えて systemd に起動し直させる。
+// 正常な待ちは約2秒（⑦機の実測: 2026-11-06 14:21:19→21・2026-12-08 17:02:58.892→17:03:01.006）。
+// 止まる形（削除の瞬間に別のセッションがやり取りを抱えていると、matter.js がそのセッションの
+// 終わりを待ち続ける・CommissioningServer.js:110-112）は、⑦機で 2026-12-08・12-09 の2回観測した。
+export const RESET_STALL_MS = 10_000;
+// pairing_stuck（§6-3）を立てるまでに、同じ理由の状態が続いていなければならない時間。
+// 正常な道でも一瞬は同じ形になる（M-1 が Keychain を消すまでの paired 0・total 1 は⑦機 2026-12-08 で
+// 約0.6秒、正常なリセット待ちは約2秒）ので、続いたものだけを「詰まっている」と言う。
+export const STUCK_AFTER_MS = 30_000;
 
 const log = (...a) => console.log(`[${ts()}]`, ...a);
 // WARN相当は stderr へ（systemd の StandardError=append:data/error_addon.log に載る）。
@@ -72,12 +84,36 @@ export function countPairedClients(fabrics) {
 }
 
 /**
+ * 「このままでは新しい登録を受け付けられない」形の理由（§6-3 pairing_stuck_reason）。無ければ null。
+ * ★この形が STUCK_AFTER_MS 続いたときだけ pairing_stuck を立てる（判定は startStatusWriter）。
+ *   reset_stalled: 工場出荷リセット待ちのまま（decommissioned のあと online が来ない）。
+ *   keychain_only: fabric はあるのに、登録あり（Keychain 以外）が0（ホームアプリから削除したあと
+ *                  Keychain だけが残った形。M-1 が消せなかった場合と、v1.1.x 以前の名残）。
+ * 登録手続き中かどうかはここでは見ない（手続き中は時計を数え直す・startStatusWriter）。
+ */
+export function stuckReasonOf({ fabrics, resetPending, isCommissioned }) {
+  if (resetPending && !isCommissioned) return "reset_stalled";
+  const list = fabrics ?? [];
+  if (list.length > 0 && countPairedClients(list) === 0) return "keychain_only";
+  return null;
+}
+
+/**
  * status.json の中身（updated_at を除く）。差分判定の対象でもある。
  * upstream_ok / upstream_last_ok_at は M11 で追加（S2-1候補④のmatter半分）。
  * 本体WebUI側の描画は別セッション(W12)の管轄で、ここは**フィールドを供給するのみ**。
  * 本体が読まなくても壊れない（本体は既知キーだけを見て未知キーは無視する契約）。
  */
-export function buildStatus({ version, pairedClients, fabricsTotal, pin, upstream, pairingWindowOpen = false }) {
+export function buildStatus({
+  version,
+  pairedClients,
+  fabricsTotal,
+  pin,
+  upstream,
+  pairingWindowOpen = false,
+  pairingStuck = false,
+  pairingStuckReason = null,
+}) {
   const status = {
     service: SERVICE,
     display_name: DISPLAY_NAME,
@@ -90,7 +126,13 @@ export function buildStatus({ version, pairedClients, fabricsTotal, pin, upstrea
     //   書き直す（キー無しと同じく本体は何も出さない）。起動時は新しいプロセスの実態（窓は閉じている）
     //   で上書きされるので、前のプロセスの true は残らない。
     pairing_window_open: pairingWindowOpen === true,
+    // このままでは新しい登録を受け付けられない状態が続いているか（§6-3・2026-12-09）。★常に bool で
+    //   書く（本体は === true だけを見る）。起動時も実態で書くので、前のプロセスの true は残らない。
+    //   ★true は「~/addon-data/matter-bridge を丸ごと消して起動し直せば登録を受け付ける」という宣言。
+    pairing_stuck: pairingStuck === true,
   };
+  // 理由は true のときだけ（本体は読まない・§6-3。journal の行と照らすため）。
+  if (pairingStuck === true && pairingStuckReason) status.pairing_stuck_reason = pairingStuckReason;
   // ★値が無ければキーごと書かない（M15・I1）。§6-3 の型は upstream_ok=bool・
   //   upstream_last_ok_at=非空str で、null は型違い（本体が「取得できません」を出す余地がある）。
   //   pin と同じ流儀に揃える。
@@ -204,9 +246,32 @@ export async function removeQr(dataDir) {
  * ★onResetComplete: 工場出荷リセットのあと再びオンラインになり、新しい PIN/QR を
  *   status.json・qr.svg へ書き終えてから1回だけ呼ぶ（M15・S1）。呼び出し側（index.js）は
  *   ここでプロセスを終えて systemd に起動し直させ、エンドポイントの購読を貼り直す。
- * 返り値: { stop: 購読解除, refresh: 再評価して差分があれば書く }。
+ * ★onResetStalled（① 判断52）: decommissioned のあと resetStallMs たっても工場出荷リセットが
+ *   始まらなければ1回だけ呼ぶ。呼び出し側（index.js）は onResetComplete と同じ終了コード 75 で終える。
+ *   時計を止めるのは: リセットが始まった（goingOffline＝ServerNode.eraseWithMutex が最初に通る
+ *   Node.cancelWithMutex・Node.js:203。ServerNode.js:126-129 で "resetting to factory defaults" より前）
+ *   ／endpoint の reset ／オンラインへ戻った／再び登録された／stop()。
+ *   ★結果は人の restart と同じ（ストレージは消えない・コードは前のまま・fabricIndex は続き）。
+ * ★pairing_stuck（§6-3）: stuckReasonOf の形が stuckAfterMs 続いたら true。形が変われば数え直し、
+ *   形が無くなれば false。登録手続き中（inCommissioning）は true にせず数え直す。旧置き場所
+ *   （legacyStorage・〜1.0.2）が在る機体では書かない（丸ごと消すと exit 78 で起動しなくなるため・storage.js）。
+ *   「続いた」を書くために時計で評価し直す（ほかの書き直しは出来事だけが契機）。
+ * 返り値: { stop: 購読解除と時計の停止, refresh: 再評価して差分があれば書く }。
  */
-export async function startStatusWriter({ server, repoRoot, dataDir, upstream = null, onResetComplete = null }) {
+export async function startStatusWriter({
+  server,
+  repoRoot,
+  dataDir,
+  upstream = null,
+  onResetComplete = null,
+  onResetStalled = null,
+  inCommissioning = () => false,
+  legacyStorage = join(dataDir, NODE_ID),
+  // 時計（試験では模擬を渡す）。unref: この時計だけでプロセスを生かし続けない（稼働中は matter.js が生かす）。
+  timers = { setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout: (h) => clearTimeout(h) },
+  resetStallMs = RESET_STALL_MS,
+  stuckAfterMs = STUCK_AFTER_MS,
+}) {
   const version = await readVersion(repoRoot);
   if (version === "unknown") {
     warn("WARN VERSIONファイルを読めず version=unknown（本体はこのカードを描画しない）");
@@ -215,6 +280,70 @@ export async function startStatusWriter({ server, repoRoot, dataDir, upstream = 
   let last = null;
   let lastQr = null; // このプロセスで書いた QR の中身（同じなら書き直さない）
   let resetPending = false; // decommissioned 〜 リセット後にオンラインへ戻るまで
+  let stopped = false; // stop() のあとは時計を仕掛けない（列に残った評価が仕掛け直さないように）
+
+  // ■ ① リセット待ちの時計
+  let stallTimer = null;
+  const stopStallClock = () => {
+    if (stallTimer === null) return;
+    timers.clearTimeout(stallTimer);
+    stallTimer = null;
+  };
+  const startStallClock = () => {
+    if (stopped || !onResetStalled || stallTimer !== null) return;
+    stallTimer = timers.setTimeout(() => {
+      stallTimer = null;
+      if (!resetPending) return;
+      warn(`WARN 工場出荷リセットが${resetStallMs / 1000}秒たっても始まらないので、プロセスを終えて起動し直す（ストレージは消さない）`);
+      onResetStalled();
+    }, resetStallMs);
+  };
+
+  // ■ pairing_stuck の時計
+  let stuckCandidate = null; // いま見えている形（stuckReasonOf）
+  let stuckTimer = null;
+  let stuckHeld = false; // 同じ形が stuckAfterMs 続いた
+  let legacyNoted = false;
+  const stopStuckClock = () => {
+    if (stuckTimer === null) return;
+    timers.clearTimeout(stuckTimer);
+    stuckTimer = null;
+  };
+  const startStuckClock = () => {
+    stopStuckClock();
+    if (stopped) return;
+    stuckTimer = timers.setTimeout(() => {
+      stuckTimer = null;
+      stuckHeld = true;
+      run();
+    }, stuckAfterMs);
+  };
+  // update の中で呼ぶ（評価は1本の列なので、ここでの状態の変化は順に起きる）。
+  const evaluateStuck = (fabrics) => {
+    const reason = stuckReasonOf({ fabrics, resetPending, isCommissioned: server.lifecycle.isCommissioned });
+    if (reason !== stuckCandidate) {
+      stuckCandidate = reason;
+      stuckHeld = false;
+      if (reason) startStuckClock();
+      else stopStuckClock();
+    }
+    if (!stuckHeld) return { stuck: false, reason: null };
+    if (inCommissioning()) {
+      // 手続き中は立てない。終わったことを知らせる出来事が来ないこともあるので、時計で数え直す。
+      stuckHeld = false;
+      startStuckClock();
+      return { stuck: false, reason: null };
+    }
+    if (existsSync(legacyStorage)) {
+      if (!legacyNoted) {
+        legacyNoted = true;
+        log(`旧置き場所にペアリング情報が残っているので pairing_stuck を立てない（${reason}・${legacyStorage}）`);
+      }
+      return { stuck: false, reason: null };
+    }
+    return { stuck: true, reason };
+  };
+
   const update = async () => {
     // fabrics 生配列から算出: paired_clients=Keychain除外数 / fabrics_total=総数。
     const fabrics = server.state.operationalCredentials.fabrics ?? [];
@@ -250,6 +379,7 @@ export async function startStatusWriter({ server, repoRoot, dataDir, upstream = 
         warn(`WARN qr.svg の削除に失敗（継続）: ${e?.message ?? e}`);
       }
     }
+    const stuck = evaluateStuck(fabrics);
     const current = buildStatus({
       version,
       pairedClients: countPairedClients(fabrics),
@@ -257,13 +387,16 @@ export async function startStatusWriter({ server, repoRoot, dataDir, upstream = 
       pin,
       upstream,
       pairingWindowOpen: isPairingWindowOpen(server),
+      pairingStuck: stuck.stuck,
+      pairingStuckReason: stuck.reason,
     });
     if (JSON.stringify(current) === JSON.stringify(last)) return;
     try {
       await writeStatus(dataDir, current);
       last = current; // 書けた時だけ更新＝失敗は次の変化で再試行される
+      const stuckNote = current.pairing_stuck ? `true（${current.pairing_stuck_reason}）` : "false";
       log(
-        `status.json更新: paired_clients=${current.paired_clients} fabrics_total=${current.fabrics_total} version=${current.version} pin=${pinNote} pairing_window_open=${current.pairing_window_open}`,
+        `status.json更新: paired_clients=${current.paired_clients} fabrics_total=${current.fabrics_total} version=${current.version} pin=${pinNote} pairing_window_open=${current.pairing_window_open} pairing_stuck=${stuckNote}`,
       );
     } catch (e) {
       warn(`WARN status.json書き出しに失敗（継続）: ${e?.message ?? e}`);
@@ -282,14 +415,21 @@ export async function startStatusWriter({ server, repoRoot, dataDir, upstream = 
 
   // fabric変化（追加/削除/更新）。定期ポーリング不要。
   const onFabricsChanged = () => run();
-  const onCommissioned = () => run();
-  const onDecommissioned = () => {
-    resetPending = true; // この時点のコードはリセットで捨てられる
+  const onCommissioned = () => {
+    stopStallClock(); // 再び登録された
     run();
   };
+  const onDecommissioned = () => {
+    resetPending = true; // この時点のコードはリセットで捨てられる
+    startStallClock();
+    run();
+  };
+  // リセットが始まった（またはプロセスを終えるところ）。① の時計を止めるだけで、評価はしない。
+  const onResetStarted = () => stopStallClock();
   const onOnline = () => {
     const afterReset = resetPending; // リセット後の再始動（新しいコードが読める）
     resetPending = false;
+    stopStallClock();
     const done = run();
     // ★新しい PIN/QR を書き終えてから知らせる（M15・S1）。
     if (afterReset && onResetComplete) {
@@ -300,17 +440,24 @@ export async function startStatusWriter({ server, repoRoot, dataDir, upstream = 
   server.lifecycle.commissioned.on(onCommissioned);
   server.lifecycle.decommissioned.on(onDecommissioned);
   server.lifecycle.online.on(onOnline);
+  server.lifecycle.goingOffline.on(onResetStarted);
+  server.lifecycle.reset.on(onResetStarted);
   // 外から開けられた窓の開閉（時間切れで閉じた場合を含む）。★停止時は stop() で先に外すので、
   //   server.close() が窓を閉じても status.json は書き直さない（install.sh の起動確認は mtime を見る）。
   const onWindowStatus = () => run();
   server.events.administratorCommissioning.windowStatus$Changed.on(onWindowStatus);
   return {
     stop: () => {
+      stopped = true;
       server.events.commissioning.fabricsChanged.off(onFabricsChanged);
       server.lifecycle.commissioned.off(onCommissioned);
       server.lifecycle.decommissioned.off(onDecommissioned);
       server.lifecycle.online.off(onOnline);
+      server.lifecycle.goingOffline.off(onResetStarted);
+      server.lifecycle.reset.off(onResetStarted);
       server.events.administratorCommissioning.windowStatus$Changed.off(onWindowStatus);
+      stopStallClock();
+      stopStuckClock();
     },
     // sync が本体接続状態の反転時に呼ぶ。失敗しても呼び出し元へ投げ返さない。
     refresh: run,

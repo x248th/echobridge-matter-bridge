@@ -176,6 +176,14 @@ await server.start();
 // 本体WebUI向けの契約ファイル群（status.json と、未登録のときだけ qr.svg。契機は status.js）。
 // いずれもUX付加物なので、失敗してもブリッジ本体の機能は止めない。
 let refreshStatus = () => {}; // 状態ファイルが書けなかった場合も sync 側を壊さない no-op 既定
+// matter.js の内側への口（fabric の一覧・登録手続き中か・fabric を消す）。下の状態ファイルと
+// Keychain の後始末の両方が使う。組めなくても両方とも縮退して動く（手続き中は「でない」と見る）。
+let accessors = null;
+try {
+  accessors = matterAccessors(server, { FabricManager, FailsafeContext, Lifecycle });
+} catch (e) {
+  warn(`WARN matter.js の内側への口を組めなかった（ブリッジは継続）: ${e?.message ?? e}`);
+}
 try {
   // ★登録済みのときはペアリングコードと QR 文字列を出さない（M15・C1。組み立ては status.js）。
   for (const line of pairingLogLines(server)) log(line);
@@ -195,6 +203,12 @@ try {
       log("工場出荷リセット後にオンラインへ戻った。購読を貼り直すためプロセスを終える（systemd が起動し直す）");
       setImmediate(() => shutdown("工場出荷リセット", EXIT_RESTART_AFTER_RESET));
     },
+    // ★① 判断52: 削除のあとリセットが始まらないまま止まる形（⑦機 2026-12-08・12-09）を、人の restart と
+    //   同じ形で戻す（ストレージは消えない・コードは前のまま）。止まりの中でも SIGTERM のこの shutdown で
+    //   止まり、起動し直してコードが出たことは⑦機で2回確かめてある（人間の報告: 2026-12-08 の restart、
+    //   2026-12-09 のカードの停止→起動〔停止は1秒〕）。
+    onResetStalled: () => setImmediate(() => shutdown("工場出荷リセット待ちの時間切れ", EXIT_RESTART_AFTER_RESET)),
+    inCommissioning: accessors?.inCommissioning,
   });
   stopStatusWriter = writer.stop;
   refreshStatus = writer.refresh;
@@ -206,8 +220,10 @@ try {
 //   消すと fabric が0件になり、matter.js の工場出荷リセット → 上の onResetComplete の経路に乗る。
 //   起動時には判定しない（すでに Keychain だけが残っている機体は、この仕組みでは救わない）。
 try {
-  const cleanup = installKeychainCleanup({ ...matterAccessors(server, { FabricManager, FailsafeContext, Lifecycle }), log, warn });
-  stopKeychainCleanup = cleanup.stop;
+  if (accessors) {
+    const cleanup = installKeychainCleanup({ ...accessors, log, warn });
+    stopKeychainCleanup = cleanup.stop;
+  }
 } catch (e) {
   warn(`WARN Keychain の後始末を仕掛けられなかった（ブリッジは継続）: ${e?.message ?? e}`);
 }
