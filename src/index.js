@@ -13,6 +13,7 @@ import { installErrorLogCap } from "./errlog.js";
 import { waitForUpstream } from "./startup.js";
 import { ts } from "./logtime.js";
 import { installKeychainCleanup, matterAccessors } from "./keychain_cleanup.js";
+import { BridgeRootEndpoint, networkOptions } from "./subscriptions.js";
 import {
   vendorId,
   productId,
@@ -146,10 +147,11 @@ const upstream = { ok: true, lastOkAt: new Date().toISOString() };
 // 版数は VERSION ファイルを出所とし、採番規則は identity.js に集約する（二重管理の回避）。
 const { softwareVersion, softwareVersionString } = softwareVersionFrom(await readVersion(repoRoot));
 
-server = await ServerNode.create({
+// root は前の購読を新しい順に張り直す型、購読の maxInterval は60秒（理由と見直す場所は subscriptions.js）。
+server = await ServerNode.create(BridgeRootEndpoint, {
   environment,
   id: NODE_ID,
-  network: { port },
+  network: networkOptions(port),
   productDescription: { name: deviceName, deviceType: AggregatorEndpoint.deviceType },
   basicInformation: {
     vendorId: VendorId(vendorId),
