@@ -30,6 +30,12 @@ export function newestFirst(subscriptions) {
 }
 
 export class NewestFirstSubscriptionsServer extends SubscriptionsServer {
+  // ★基底の状態の型（subscriptions に保存の印 quality N）を明示して引き継ぐ。無いと、基底がまだ型を作っていない
+  // とき（本番の順）に matter.js が型を引き継がず、購読が保存に一度も書かれない（v1.2.3 の後退・⑦機 2026-12-11。
+  // Behavior.js:251-253 は自分の schema を持つときだけそれを使い、ClassSemantics.js:65-83 は基底の型が
+  // まだ無ければ引き継がない）。tests/subscriptions_persist.test.js が見張る。
+  static schema = SubscriptionsServer.schema;
+
   async reestablishFormerSubscriptions() {
     this.internal.formerSubscriptions = newestFirst(this.internal.formerSubscriptions);
     return super.reestablishFormerSubscriptions();
