@@ -5,6 +5,9 @@ import { createThrottle } from "./throttle.js";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8099";
 const REQUEST_TIMEOUT_MS = 10_000;
+// GET /health の時間切れ（v1.2.5）。§3: 件数を数えるだけで WTY に問い合わせず錠も取らない＝すぐ返る
+// （dev 機の実測 約1ミリ秒）。止まっている間は接続が拒否される。ir-bridge（v0.4.0）と同じ3秒。
+export const HEALTH_TIMEOUT_MS = 3_000;
 const SSE_IDLE_TIMEOUT_MS = 60_000; // 無受信60秒(本体keepalive30秒×2欠落)で切断とみなす
 
 // WARN相当は stderr へ（systemd の StandardError=append:data/error_addon.log に載る）。
@@ -43,11 +46,12 @@ function asBool(v, what) {
 }
 
 export class EchoBridgeClient {
-  constructor({ baseUrl, token, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  constructor({ baseUrl, token, timeoutMs = REQUEST_TIMEOUT_MS, healthTimeoutMs = HEALTH_TIMEOUT_MS } = {}) {
     const raw = baseUrl || process.env.ECHOBRIDGE_URL || DEFAULT_BASE_URL;
     this.baseUrl = raw.replace(/\/+$/, ""); // 末尾/正規化
     this.token = token ?? process.env.ECHOBRIDGE_TOKEN ?? null;
     this.timeoutMs = timeoutMs;
+    this.healthTimeoutMs = healthTimeoutMs;
     // SSE の不正 data 行の WARN の間引き（M13・§6-2）。再接続をまたいで効くよう接続ごとでなくここに持つ。
     this._badLineThrottle = createThrottle();
   }
@@ -69,10 +73,17 @@ export class EchoBridgeClient {
   // 以前は fetch が解決した時点で clearTimeout していたため、本体がヘッダだけ返して本文を
   // 止めると**無期限に待って**いた（起動時なら status.json が出ず install.sh が失敗、
   // 稼働中なら同期ループが止まったまま再接続もしない）。
-  async _get(path) {
+  // ★外からの signal（v1.2.5・5）: 止めるとき（StateSync.stop）に待ち中の /api/states を打ち切る。
+  //   無いと終了処理が最大10秒待たされる（index.js の15秒の保険に近い）。
+  async _get(path, { signal } = {}) {
     const url = this._url(path);
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), this.timeoutMs);
+    const onAbort = () => ctl.abort();
+    if (signal) {
+      if (signal.aborted) ctl.abort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
     try {
       let resp;
       try {
@@ -97,6 +108,36 @@ export class EchoBridgeClient {
       return data;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  /**
+   * GET /health に 200 が返ったか（本体の API のプロセスが応答したか・v1.2.5）。例外は出さない。
+   * §3: 200 は「プロセスが応答した」ことだけを示す＝本文（件数）は判定に使わない。トークン不要の EP なので
+   * key も付けない。拒否・時間切れ（healthTimeoutMs）・200 以外はすべて false。
+   */
+  async health({ signal } = {}) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), this.healthTimeoutMs);
+    const onAbort = () => ctl.abort();
+    if (signal) {
+      if (signal.aborted) ctl.abort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      const resp = await fetch(`${this.baseUrl}/health`, { signal: ctl.signal });
+      try {
+        await resp.body?.cancel(); // 本文は読まない（接続を残さない）
+      } catch {
+        /* noop */
+      }
+      return resp.status === 200;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -112,9 +153,9 @@ export class EchoBridgeClient {
       };
     });
   }
-  async getStates() {
+  async getStates({ signal } = {}) {
     // [{instance,is_on,brightness}]（brightness -1 = 真オフライン。§3 でこの経路にだけ現れる）
-    const states = asArray((await this._get("/api/states")).states, "states");
+    const states = asArray((await this._get("/api/states", { signal })).states, "states");
     return states.map((s, i) => {
       asObject(s, `states[${i}]`);
       return {

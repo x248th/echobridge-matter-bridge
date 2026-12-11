@@ -6,6 +6,7 @@ import { FabricManager, FailsafeContext } from "@matter/main/protocol";
 import { EchoBridgeClient } from "./client.js";
 import { buildBridge } from "./devices.js";
 import { StateSync } from "./sync.js";
+import { UpstreamMonitor } from "./upstream.js";
 import { pairingLogLines, readVersion, startStatusWriter } from "./status.js";
 import { DATA_DIR, ERROR_LOG, ERROR_LOG_OLD, NODE_ID, STORAGE_DIR, repoRoot } from "./paths.js";
 import { LegacyStorageError, prepareStorage } from "./storage.js";
@@ -51,6 +52,7 @@ const EXIT_RESTART_AFTER_RESET = 75; // 78 以外の非0（unit の RestartPreve
 const SHUTDOWN_TIMEOUT_MS = 15_000;
 let server = null;
 let sync = null;
+let upstreamMonitor = null;
 let stopStatusWriter = () => {};
 let stopKeychainCleanup = () => {};
 let closing = false;
@@ -65,6 +67,7 @@ const shutdown = async (reason, code = 0) => {
   try {
     stopKeychainCleanup();
     stopStatusWriter();
+    if (upstreamMonitor) await upstreamMonitor.stop();
     if (sync) await sync.stop();
     if (server) {
       await server.close(); // runtime.signals=false のため、この close が実体（並行closeと競合しない）
@@ -139,7 +142,8 @@ const { lights, scenes } = await waitForUpstream({
 log(`本体構成取得: lights=${lights.length} scenes=${scenes.length}`);
 
 // 本体接続状態の共有ホルダ（M11・S2-1候補④のmatter半分）。
-// sync が全同期の成否で書き換え、status.js が status.json へ載せる。
+// upstream.js が GET /health の結果で書き換え（v1.2.5。v1.2.4 までは sync が全同期の成否で書いていた）、
+// status.js が status.json へ載せる。
 // ここに来た時点で getLights/getScenes が成功しているので初期値は ok:true が事実に即する
 // （false から始めると起動直後に必ず false→true の遷移が起きて status.json を二度書く）。
 const upstream = { ok: true, lastOkAt: new Date().toISOString() };
@@ -230,8 +234,11 @@ try {
   warn(`WARN Keychain の後始末を仕掛けられなかった（ブリッジは継続）: ${e?.message ?? e}`);
 }
 
-// 状態同期ワーカー起動（初期全同期→SSE購読→再接続→保険ポーリング）。
-// upstream を渡して本体接続状態を記録させ、真偽が反転した時だけ status.json を書き直す
-// （毎回書くと5分ごとにSD書込が発生するため。詳細は sync.js の _setUpstream）。
-sync = new StateSync(client, lightsByInstance, { upstream, onUpstreamChange: () => refreshStatus() });
+// 状態同期ワーカー起動（SSE購読→つながるたびに全同期→再接続→保険。全同期の係は sync.js）。
+sync = new StateSync(client, lightsByInstance);
 sync.start();
+
+// 本体の API とつながっているか（upstream_ok）を GET /health で確かめる（v1.2.5・upstream.js）。
+// 真偽が変わったときだけ status.json を書き直す（毎回書くと SD を消耗する・DEV_LOG M11）。
+upstreamMonitor = new UpstreamMonitor(client, { upstream, onChange: () => refreshStatus() });
+upstreamMonitor.start();

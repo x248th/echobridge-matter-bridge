@@ -49,15 +49,17 @@ export function clampNodeLabel(name) {
 export const pctToLevel = (p) => Math.max(1, Math.round((p * 254) / 100));
 export const levelToPct = (l) => Math.min(100, Math.max(1, Math.round((l * 100) / 254)));
 
-class LightBridge {
+export class LightBridge {
   constructor(client, instance, dimmable, endpoint) {
     this.client = client;
     this.instance = instance;
     this.dimmable = dimmable;
     this.ep = endpoint;
-    this.known = { isOn: null, pct: null }; // 本体の last-known 状態（冪等ガード基準）
+    // 本体の last-known 状態（冪等ガード基準）。reachable はエンドポイントを true で作るので true から。
+    this.known = { isOn: null, pct: null, reachable: true };
     this._levelTimer = null;
     this._pendingPct = null;
+    this._chain = Promise.resolve(); // applyState を照明ごとに1本ずつ通す（v1.2.5・5）
 
     endpoint.events.onOff.onOff$Changed.on((value, _old, ctx) => {
       if (ctx?.offline) return; // 自分のリモート適用＝送り返さない
@@ -90,18 +92,40 @@ class LightBridge {
       .catch((e) => warn(`WARN light ${this.instance} brightness 送信失敗: ${e?.message ?? e}`));
   }
 
-  // 本体→Matter のリモート適用（offline set＝ハンドラは送り返さない）。部分更新は undefined 透過。
-  async applyState({ is_on, brightness } = {}) {
+  /**
+   * 本体→Matter のリモート適用（offline set＝ハンドラは送り返さない）。部分更新は undefined 透過。
+   * ★照明ごとに1本ずつ順番に通す（v1.2.5・5）。全同期が SSE のループの外で動くので、全同期と SSE の知らせが
+   *   同じ照明を同時に書きうる。順番に通さないと、片方が ep.set を待つ間にもう片方が割り込み、古い値で
+   *   上書きしうる。skipIf は「自分の番が来たときに」確かめる（全同期が古い値を入れないための見張り・sync.js）。
+   * 返り値: { skipped } または { recovered }（recovered=到達できないから戻った・v1.2.5・3）。
+   */
+  applyState(state = {}, { skipIf = null } = {}) {
+    const run = async () => {
+      if (skipIf?.()) return { skipped: true, recovered: false };
+      return this._applyNow(state);
+    };
+    const p = this._chain.then(run, run);
+    this._chain = p.catch(() => {}); // 1回の失敗で後ろを止めない（失敗は呼び手へそのまま返る）
+    return p;
+  }
+
+  async _applyNow({ is_on, brightness } = {}) {
     const patch = {};
     if (brightness === -1) {
       // 真オフライン: 到達不可＋OFF表示へ縮退（SSE経路に-1は流れない＝全同期専用）。
       await this.ep.set({ bridgedDeviceBasicInformation: { reachable: false } });
+      this.known.reachable = false;
       if (this.known.isOn !== false) patch.onOff = { onOff: false };
       this.known.isOn = false;
       if (Object.keys(patch).length) await this.ep.set(patch);
-      return;
+      return { skipped: false, recovered: false };
     }
     await this.ep.set({ bridgedDeviceBasicInformation: { reachable: true } });
+    // 到達できないから戻った（v1.2.5・3）。明るさだけの知らせで戻ると点灯は消灯のまま残るので、
+    // 呼び手（sync.js）が早めの全同期を頼む。明るさから点灯を決めない（§3 の 0=消灯・1〜100=点灯は
+    // 書き込みの /brightness/{value} だけの決まりで、/api/states と SSE には無い）。
+    const recovered = this.known.reachable === false;
+    this.known.reachable = true;
     if (is_on !== undefined && is_on !== this.known.isOn) {
       patch.onOff = { onOff: is_on };
       this.known.isOn = is_on;
@@ -114,6 +138,7 @@ class LightBridge {
       }
     }
     if (Object.keys(patch).length) await this.ep.set(patch);
+    return { skipped: false, recovered };
   }
 }
 

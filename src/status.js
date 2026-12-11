@@ -136,10 +136,11 @@ export function buildStatus({
   // ★値が無ければキーごと書かない（M15・I1）。§6-3 の型は upstream_ok=bool・
   //   upstream_last_ok_at=非空str で、null は型違い（本体が「取得できません」を出す余地がある）。
   //   pin と同じ流儀に揃える。
-  // 本体API(:8099)への到達性。true=直近の全同期が成功 / false=不達。
+  // 本体API(:8099)とつながっているか。GET /health が2回続けて失敗したら false、1回成功したら true
+  // （v1.2.5・upstream.js。WTY に届くかではない＝§6-3）。
   // アドオンだけ生きていて本体が落ちている状態を本体WebUIから見分けるための供給。
   if (upstream?.ok != null) status.upstream_ok = upstream.ok;
-  // 最後に本体APIへ到達できた時刻(ISO8601)。不達中も「いつまで生きていたか」を保つ。
+  // 最後に GET /health が成功した時刻(ISO8601)。不達中も「いつまで生きていたか」を保つ。
   if (upstream?.lastOkAt != null) status.upstream_last_ok_at = upstream.lastOkAt;
   // pin は登録を受け付けるときだけ（null/undefined ならキーごと書かない＝本体はコードも QR も出さない）。
   if (pin != null) status.pin = pin;
@@ -231,7 +232,7 @@ export async function removeQr(dataDir) {
  * 状態ファイル群（status.json・qr.svg）の書き出しを開始する。
  * 起動完了後（server.start 後）に1回評価し、以後は次の契機で評価し直す（定期的には書かない）:
  *   fabric の変化 / 登録済み⇔未登録の変化 / オンラインになった（工場出荷リセット後の再始動を含む）/
- *   本体接続状態の反転（sync が refresh を呼ぶ）/ 外から開けられた窓の開閉（windowStatus の変化・M17）。
+ *   本体接続状態の反転（upstream.js が refresh を呼ぶ・v1.2.5）/ 外から開けられた窓の開閉（windowStatus の変化・M17）。
  * 差分が無ければ書かない（本体の書き込み抑制思想に合わせSD消耗を避ける）。
  *
  * ★pin（と QR）は未登録のときだけ出す（M13）。登録済みの間は元のコードでは登録できない
@@ -459,7 +460,7 @@ export async function startStatusWriter({
       stopStallClock();
       stopStuckClock();
     },
-    // sync が本体接続状態の反転時に呼ぶ。失敗しても呼び出し元へ投げ返さない。
+    // upstream.js が本体接続状態の反転時に呼ぶ（v1.2.5。以前は sync）。失敗しても呼び出し元へ投げ返さない。
     refresh: run,
   };
 }
