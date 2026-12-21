@@ -25,6 +25,17 @@ ExecStartPre=/bin/sh -c '[ -f %REPO%/data/error_addon.log ] && [ $(stat -c%%s %R
 #   install.sh 側で行い、ここは末尾 true で**失敗しても起動を妨げない**ようにしてある
 #   （install.sh を経ずに手で起動した機体でサービスが上がらなくなるのを避けるため）。
 ExecStartPre=/bin/sh -c 'f=%REPO%/data/error_addon.log; touch "$f" 2>/dev/null; chmod 600 "$f" 2>/dev/null; true'
+# ★起動の前に matter.js のストレージの錠（matter.lock・matter.pid の2つだけ）を消す（v1.2.6）。
+# 電源断で前の起動の錠が残ると、matter.js は中の PID に kill(pid, 0) を撃って生死を見る。Linux では
+# スレッドの番号でも成功するため、たまたま同じ番号の誰か（起動中の自分のスレッド・常駐プロセスのスレッド等）
+# が居ると「生きている」と判断して起動に失敗する（⑦機 2026-12-20・DEV_LOG v1.2.6）。
+# systemd の下では、前の matter-bridge は cgroup ごと終わってからでないと次の ExecStartPre が走らない
+# （KillMode=control-group）＝ここで在る錠は古い（例外は SIGKILL でも終わらないプロセスが残ったときだけ）。
+# - 消すのはこの2ファイルだけ。同じフォルダにペアリング情報があるので、ワイルドカード・フォルダごとは使わない
+#   （ExecStartPre はシェルを通さないので、* を書いても展開されずに何も消さない）。
+# - 先頭の "-": 消せなくても（フォルダが無い・権限など）起動へ進む。錠が残れば今までどおり matter.js が判断する。
+# - %NODE_STORAGE% は install.sh が src/paths.js の NODE_STORAGE（src/index.js が使う場所）から埋める。
+ExecStartPre=-/bin/rm -f -- %NODE_STORAGE%/matter.lock %NODE_STORAGE%/matter.pid
 ExecStart=%NODE% src/index.js
 # 本体URLの注入点（CLAUDE.md §3: ハードコード禁止・既定は同一機のループバック）。
 # 本体を別機に置く構成では下の data/env が同名変数を上書きする（後勝ち）。

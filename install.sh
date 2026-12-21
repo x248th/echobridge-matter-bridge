@@ -56,7 +56,8 @@ STATUS_JSON="$ADDON_DIR/data/status.json"
 # DEV_LOG M9。機種は当時の記録に無い）に対する余裕を見て90秒。環境変数で上書き可（検証用）。
 STARTUP_TIMEOUT="${MATTER_BRIDGE_STARTUP_TIMEOUT:-90}"
 # §6-1 の id（~/addon-data/<id>/）と、matter.js がその下に作るストレージの名前。
-# src/paths.js の ADDON_ID / NODE_ID と同じ値にしておくこと（ここは JS を読めないので二重に持つ）。
+# src/paths.js の ADDON_ID / NODE_ID と同じ値にしておくこと（シェルの関数で使うので二重に持つ）。
+# ★食い違えば、下の NODE_STORAGE（src/paths.js から読む）との照合で、何も変える前に止まる（v1.2.6）。
 ADDON_ID="matter-bridge"
 NODE_ID="echobridge-matter-bridge"
 
@@ -218,6 +219,25 @@ if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
     exit 1
 fi
 STORAGE_DIR="$USER_HOME/addon-data/$ADDON_ID"
+# matter.js のストレージの場所（unit の起動前に錠を消す行が使う・v1.2.6）。
+# ★src/index.js が実際に使う場所と同じ出どころ（src/paths.js の NODE_STORAGE）から読む。
+#   unit とずれると、消す行は黙って何もしなくなるため。index.js は systemd の下で
+#   HOME＝User= のホーム（パスワードDB）・MATTER_BRIDGE_STORAGE_DIR なしで動くので、同じ条件で読む。
+#   （data/env で MATTER_BRIDGE_STORAGE_DIR を足した機体では index.js だけが動き、消す行は既定の場所を
+#   見て何もしない＝v1.2.5 までと同じ動きに戻るだけ。お客さんの機体では使わない変数。）
+NODE_STORAGE="$(cd / && env -u MATTER_BRIDGE_STORAGE_DIR -u MATTER_BRIDGE_DATA_DIR HOME="$USER_HOME" \
+    "$NODE_BIN" --input-type=module -e 'import { pathToFileURL } from "node:url"; const p = await import(pathToFileURL(process.argv[1]).href); process.stdout.write(p.NODE_STORAGE);' \
+    "$REPO_DIR/src/paths.js")" || NODE_STORAGE=""
+if [ "$NODE_STORAGE" != "$STORAGE_DIR/$NODE_ID" ]; then
+    echo "!! ストレージの場所が src/paths.js（${NODE_STORAGE:-読めない}）と install.sh（$STORAGE_DIR/$NODE_ID）で食い違う。何も変えずに止める。" >&2
+    exit 1
+fi
+# unit の ExecStartPre は引数をシェルを通さずに分ける（空白・引用符・% に意味がある）。sed の | & \ も含め、
+# 安全な文字だけのときに限る（お客さんの機体は /home/<ユーザー> で、ここに当たらない）。
+if [[ ! "$NODE_STORAGE" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    echo "!! ストレージの場所に unit へ書けない文字が入っている: $NODE_STORAGE（何も変えずに止める）" >&2
+    exit 1
+fi
 # 何かを変える前に、移行漏れを確かめる（旧 data/ にだけペアリング情報があるなら中断）。
 # 旧置き場所は最終の置き場所の data/ の下（別の場所から実行されても、見るのは今の導入の data/）。
 if ! check_legacy_storage "$ADDON_DIR/data/$NODE_ID" "$STORAGE_DIR/$NODE_ID"; then
@@ -267,7 +287,7 @@ prepare_addon_data "$USER_NAME" "$USER_HOME"
 # 3. unitテンプレートのプレースホルダを実パスに置換 → 配置
 #    ★%REPO% は最終の置き場所（契約2）。実行した場所（作業場所かもしれない）は書かない。
 echo "==> systemd unit配置: $UNIT_DST"
-sed -e "s|%REPO%|$ADDON_DIR|g" -e "s|%USER%|$USER_NAME|g" -e "s|%NODE%|$NODE_BIN|g" "$UNIT_SRC" > "$UNIT_TMP"
+sed -e "s|%REPO%|$ADDON_DIR|g" -e "s|%USER%|$USER_NAME|g" -e "s|%NODE%|$NODE_BIN|g" -e "s|%NODE_STORAGE%|$NODE_STORAGE|g" "$UNIT_SRC" > "$UNIT_TMP"
 # mktemp は 600 で作るので、配置時に権限と所有者を明示する（cp だと 600 のまま置かれる）。
 sudo install -m 0644 -o root -g root "$UNIT_TMP" "$UNIT_DST"
 rm -f "$UNIT_TMP"
